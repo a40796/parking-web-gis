@@ -1,0 +1,20 @@
+{
+  "name": "parking-web-gis",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Web GIS Parking Finder powered by Quasar, MapLibre GL JS, Turf.js, Express.js, and PostgreSQL/PostGIS",
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c cyan,green \"npm --prefix backend run dev\" \"npm --prefix frontend run dev\"",
+    "dev:pwa": "concurrently -n API,PWA -c cyan,green \"npm --prefix backend run dev\" \"npm --prefix frontend run dev:pwa\"",
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "db:init": "npm --prefix backend run db:init",
+    "db:seed": "npm --prefix backend run db:seed",
+    "build": "npm --prefix backend run build && npm --prefix frontend run build",
+    "build:pwa": "npm --prefix backend run build && npm --prefix frontend run build:pwa",
+    "test": "npm --prefix backend test && npm --prefix frontend test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
