@@ -1,3 +1,4 @@
+import path from 'node:path';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -25,6 +26,8 @@ export const env = {
   /** Set to true to keep the demo car parks next to real TDX data. */
   keepMockData: process.env.KEEP_MOCK_DATA === 'true',
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:9000',
+  /** Built frontend folder to serve (e.g. ../frontend/dist/spa). Empty = API only. */
+  staticDir: process.env.STATIC_DIR ? path.resolve(process.env.STATIC_DIR) : '',
 };
 
 export function hasTdxCredentials(): boolean {
