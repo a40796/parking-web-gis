@@ -113,9 +113,21 @@ export const useParkingStore = defineStore('parking', () => {
       const health = await parkingApi.health();
       tdxConfigured.value = health.tdxConfigured;
       supportedCities.value = health.supportedCities;
+      if (health.tdxConfigured) startAutoRefresh(health.syncIntervalSeconds);
     } catch {
       // Ignore initial check failures silently
     }
+  }
+
+  // With live TDX data, re-query the map on the same cadence the backend syncs.
+  let refreshTimer: ReturnType<typeof setInterval> | null = null;
+  function startAutoRefresh(intervalSeconds: number) {
+    if (refreshTimer) return;
+    refreshTimer = setInterval(() => {
+      if (!loading.value && !isDrawingPolygon.value && document.visibilityState === 'visible') {
+        void fetchParks();
+      }
+    }, Math.max(60, intervalSeconds) * 1000);
   }
 
   async function exportCurrentGeoJson() {

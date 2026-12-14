@@ -360,9 +360,13 @@ async function discoverInView() {
 async function syncOrSimulate() {
   syncing.value = true;
   try {
-    const res = await parkingApi.syncCity('Taipei');
+    const res = await parkingApi.syncCity();
     parkingStore.lastSyncMessage = res.message;
-    $q.notify({ type: 'positive', message: res.message });
+    $q.notify({
+      type: res.mode === 'tdx' ? 'positive' : res.mode === 'error' ? 'negative' : 'warning',
+      message: res.message,
+      multiLine: true,
+    });
     await parkingStore.fetchParks();
   } finally {
     syncing.value = false;

@@ -2,12 +2,28 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
+function list(value: string | undefined, fallback: string[]): string[] {
+  const items = (value || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return items.length > 0 ? items : fallback;
+}
+
 export const env = {
   port: Number(process.env.PORT || 3001),
   databaseUrl:
     process.env.DATABASE_URL || 'postgresql://postgres@localhost:5432/parking_gis',
   tdxClientId: process.env.TDX_CLIENT_ID?.trim() || '',
   tdxClientSecret: process.env.TDX_CLIENT_SECRET?.trim() || '',
+  /** TDX city codes to keep in sync, e.g. "Taipei,NewTaipei". */
+  tdxCities: list(process.env.TDX_CITIES, ['Taipei']),
+  /** How often to refresh remaining spaces, in seconds (minimum 60). */
+  tdxSyncIntervalSeconds: Math.max(60, Number(process.env.TDX_SYNC_INTERVAL_SECONDS || 120)),
+  /** How often to refresh car park info (names, fares, positions), in hours. */
+  tdxFullSyncHours: Math.max(1, Number(process.env.TDX_FULL_SYNC_HOURS || 24)),
+  /** Set to true to keep the demo car parks next to real TDX data. */
+  keepMockData: process.env.KEEP_MOCK_DATA === 'true',
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:9000',
 };
 

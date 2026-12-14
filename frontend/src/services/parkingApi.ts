@@ -32,7 +32,11 @@ export const parkingApi = {
       database: string;
       postgisVersion?: string;
       totalParkingLots: number;
+      tdxParkingLots: number;
       tdxConfigured: boolean;
+      tdxCities: string[];
+      syncIntervalSeconds: number;
+      lastSync: { city: string; status: string; message: string; syncedAt: string } | null;
       supportedCities: Array<{ code: string; label: string }>;
     };
   },
@@ -65,13 +69,14 @@ export const parkingApi = {
     return data;
   },
 
-  async syncCity(city: string) {
+  /** Without a city, the backend syncs every city in TDX_CITIES. */
+  async syncCity(city?: string) {
     const { data } = await apiClient.post<{
-      mode: 'tdx' | 'mock';
+      mode: 'tdx' | 'mock' | 'error';
       city: string;
       syncedCount: number;
       message: string;
-    }>('/sync', { city });
+    }>('/sync', city ? { city } : {});
     return data;
   },
 
