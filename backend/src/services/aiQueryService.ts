@@ -1,6 +1,6 @@
 import { env } from '../config/env.js';
 
-/** What the LLM understood the user is looking for. */
+/** What Gemma understood the user is looking for. */
 export interface InterpretedQuery {
   /** Best search string for a map geocoder, e.g. 「臺北市兒童美術館」. */
   searchText: string;
@@ -18,8 +18,18 @@ Give up to 3 alternatives (other official names, English name, or the street add
 If the text is already a precise name or address, return it unchanged.
 Reply with only a JSON object: {"searchText": string, "alternatives": string[], "city": string}`;
 
+const SCHEMA = {
+  type: 'object',
+  properties: {
+    searchText: { type: 'string' },
+    alternatives: { type: 'array', items: { type: 'string' } },
+    city: { type: 'string' },
+  },
+  required: ['searchText', 'alternatives', 'city'],
+};
+
 export function isAiSearchEnabled(): boolean {
-  return Boolean(env.llmBaseUrl && env.llmModel);
+  return Boolean(env.gemmaApiUrl && env.gemmaUsername && env.gemmaPassword);
 }
 
 /** Pull the first JSON object out of a model reply (handles ```json fences and stray text). */
@@ -45,9 +55,61 @@ export function parseInterpretation(text: string): InterpretedQuery | null {
 
 const cache = new Map<string, InterpretedQuery>();
 
+// JWT from the kotonoha Gemma API (POST /api/login), reused until shortly before it expires.
+let token: { value: string; expiresAt: number } | null = null;
+
+function baseUrl(): string {
+  return env.gemmaApiUrl.replace(/\/+$/, '');
+}
+
+async function login(signal: AbortSignal): Promise<string | null> {
+  const res = await fetch(`${baseUrl()}/api/login`, {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: env.gemmaUsername, password: env.gemmaPassword }),
+  });
+  if (!res.ok) {
+    console.warn('[ai-search] Gemma login HTTP', res.status);
+    return null;
+  }
+  const data = (await res.json()) as { token?: string; expires_at?: string | number };
+  if (!data.token) return null;
+  const exp =
+    typeof data.expires_at === 'number'
+      ? data.expires_at * (data.expires_at < 1e12 ? 1000 : 1)
+      : Date.parse(data.expires_at ?? '') || Date.now() + 50 * 60_000;
+  token = { value: data.token, expiresAt: exp - 60_000 };
+  return token.value;
+}
+
+async function getToken(signal: AbortSignal): Promise<string | null> {
+  if (token && token.expiresAt > Date.now()) return token.value;
+  return login(signal);
+}
+
+async function chat(q: string, bearer: string, signal: AbortSignal): Promise<Response> {
+  return fetch(`${baseUrl()}/api/chat`, {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${bearer}` },
+    body: JSON.stringify({
+      ...(env.gemmaModel ? { model: env.gemmaModel } : {}),
+      stream: false,
+      web_search: false,
+      think: false,
+      format: SCHEMA,
+      options: { temperature: 0, num_predict: 300 },
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: q },
+      ],
+    }),
+  });
+}
+
 /**
- * Ask the self-hosted LLM (any OpenAI-compatible /v1/chat/completions server:
- * Ollama, llama.cpp, vLLM, LM Studio) to rewrite a free-form query.
+ * Ask Albert's self-hosted Gemma (kotonoha API at ai.kansoapp.org) to rewrite a free-form query.
  * Returns null when AI is off or the call fails, so search falls back to the raw text.
  */
 export async function interpretQuery(query: string): Promise<InterpretedQuery | null> {
@@ -57,37 +119,29 @@ export async function interpretQuery(query: string): Promise<InterpretedQuery | 
   if (cached) return cached;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), env.llmTimeoutMs);
+  const timeout = setTimeout(() => controller.abort(), env.gemmaTimeoutMs);
   try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (env.llmApiKey) headers.Authorization = `Bearer ${env.llmApiKey}`;
-    const res = await fetch(`${env.llmBaseUrl.replace(/\/+$/, '')}/chat/completions`, {
-      method: 'POST',
-      signal: controller.signal,
-      headers,
-      body: JSON.stringify({
-        model: env.llmModel,
-        temperature: 0,
-        max_tokens: 300,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: q },
-        ],
-      }),
-    });
+    let bearer = await getToken(controller.signal);
+    if (!bearer) return null;
+    let res = await chat(q, bearer, controller.signal);
+    if (res.status === 401) {
+      token = null;
+      bearer = await login(controller.signal);
+      if (!bearer) return null;
+      res = await chat(q, bearer, controller.signal);
+    }
     if (!res.ok) {
-      console.warn('[ai-search] LLM HTTP', res.status, (await res.text()).slice(0, 200));
+      console.warn('[ai-search] Gemma chat HTTP', res.status, (await res.text()).slice(0, 200));
       return null;
     }
-    const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-    const result = parseInterpretation(data.choices?.[0]?.message?.content ?? '');
+    const data = (await res.json()) as { reply?: string };
+    const result = parseInterpretation(data.reply ?? '');
     if (!result) return null;
     if (cache.size > 500) cache.clear();
     cache.set(q, result);
     return result;
   } catch (err) {
-    console.warn('[ai-search] LLM query rewrite failed:', err instanceof Error ? err.message : err);
+    console.warn('[ai-search] Gemma query rewrite failed:', err instanceof Error ? err.message : err);
     return null;
   } finally {
     clearTimeout(timeout);
