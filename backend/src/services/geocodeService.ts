@@ -177,11 +177,104 @@ function dedupe(list: GeocodeCandidate[], limit = 8): GeocodeCandidate[] {
   return out;
 }
 
+
+/**
+ * 「中壢 兒童美術館」: a leading area name, then the place. OSM names rarely contain the
+ * district (the museum is 「桃園市兒童美術館」 in 中壢區), so the pair is searched as
+ * "place, near area" instead of as one string.
+ */
+export function splitAreaQuery(query: string): { area: string; place: string } | null {
+  const parts = query.trim().split(/\s+/);
+  if (parts.length < 2) return null;
+  const [area, ...rest] = parts;
+  const place = rest.join(' ');
+  // Area must look like a Chinese place name (2–6 chars) and the place must be non-trivial.
+  if (!/^[\u4e00-\u9fff]{2,6}$/.test(area) || place.length < 2) return null;
+  return { area, place };
+}
+
+/** Where an area name like 中壢 / 中壢區 / 桃園 is. */
+async function resolveArea(area: string): Promise<LatLng | null> {
+  const tries = /[區鄉鎮市縣]$/.test(area) ? [area] : [`${area}區`, `${area}市`, area];
+  for (const t of tries) {
+    const hit = (await searchPhoton(t, TAIPEI_CENTER))[0];
+    if (hit) return { lat: hit.lat, lng: hit.lng };
+  }
+  const hit = (await searchNominatim(area))[0];
+  return hit ? { lat: hit.lat, lng: hit.lng } : null;
+}
+
+/** Overpass name search around a point: finds partial CJK names that geocoders miss. */
+async function searchOverpassByName(name: string, near: LatLng, radiusDeg = 0.12): Promise<GeocodeCandidate[]> {
+  // Drop regex/QL special characters (place names don't need them), then accept 台 or 臺.
+  const pattern = name.replace(/[.*+?^${}()|[\]\\"]/g, '').trim().replace(/[臺台]/g, '[臺台]');
+  if (pattern.length < 2) return [];
+  const bbox = [near.lat - radiusDeg, near.lng - radiusDeg, near.lat + radiusDeg, near.lng + radiusDeg]
+    .map((v) => v.toFixed(4))
+    .join(',');
+  const query = `[out:json][timeout:10];nwr["name"~"${pattern}"](${bbox});out center tags 15;`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': USER_AGENT },
+      body: `data=${encodeURIComponent(query)}`,
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      elements?: Array<{ lat?: number; lon?: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }>;
+    };
+    const out: GeocodeCandidate[] = [];
+    for (const el of json.elements ?? []) {
+      const lat = el.lat ?? el.center?.lat;
+      const lng = el.lon ?? el.center?.lon;
+      const tags = el.tags ?? {};
+      if (lat === undefined || lng === undefined || !tags.name) continue;
+      // Skip construction sites and bare outlines without a purpose.
+      const type = tags.tourism || tags.amenity || tags.leisure || tags.shop || tags.building || '';
+      if (!type) continue;
+      const addr =
+        tags['addr:full'] ||
+        [tags['addr:city'], tags['addr:district'], tags['addr:street'], tags['addr:housenumber'] && `${tags['addr:housenumber']}號`]
+          .filter(Boolean)
+          .join('');
+      out.push({ displayName: addr ? `${tags.name}, ${addr}` : tags.name, lat, lng, type });
+    }
+    // Main attractions (museums, etc.) before buildings and parks that merely share a word.
+    const weight = (c: GeocodeCandidate) =>
+      ['museum', 'gallery', 'attraction', 'arts_centre', 'library', 'theatre'].includes(c.type) ? 0 : 1;
+    return out.sort((a, b) => weight(a) - weight(b));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export async function searchLocations(query: string, near: LatLng = TAIPEI_CENTER): Promise<GeocodeCandidate[]> {
   const variants = buildQueryVariants(query);
   if (variants.length === 0) return [];
   const [q] = variants;
-  const center = inTaiwan(near.lat, near.lng) ? near : TAIPEI_CENTER;
+  let center = inTaiwan(near.lat, near.lng) ? near : TAIPEI_CENTER;
+
+  // 「中壢 兒童美術館」: search the place around the named area.
+  const split = splitAreaQuery(q);
+  if (split) {
+    const areaCenter = await resolveArea(split.area);
+    if (areaCenter && inTaiwan(areaCenter.lat, areaCenter.lng)) {
+      center = areaCenter;
+      const [photon, overpass] = await Promise.all([
+        searchPhoton(split.place, areaCenter),
+        searchOverpassByName(split.place, areaCenter),
+      ]);
+      const nearby = rankByDistance([...overpass, ...photon], areaCenter).filter(
+        (c) => distanceKm(areaCenter, c) < 25,
+      );
+      if (nearby.length > 0) return dedupe(nearby);
+    }
+  }
 
   // Optional AI step: the self-hosted LLM turns free-form text into a precise place name.
   const ai = await interpretQuery(q);
@@ -217,6 +310,11 @@ export async function searchLocations(query: string, near: LatLng = TAIPEI_CENTE
     if (results.length > 0) break;
     await new Promise((r) => setTimeout(r, geocodeTiming.nominatimGapMs));
     results = await searchNominatim(v);
+  }
+
+  // Last resort: a name search around the map center catches partial names geocoders miss.
+  if (results.length === 0) {
+    results = await searchOverpassByName(q, center);
   }
 
   return finish(results);

@@ -94,3 +94,56 @@ describe('rankByDistance', async () => {
     expect(ranked.map((r) => r.displayName)).toEqual(['台北A', '台北B', tainan.displayName, china.displayName]);
   });
 });
+
+describe('area + place queries', async () => {
+  const { splitAreaQuery, searchLocations } = await import('./geocodeService.js');
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('splits a leading area name', () => {
+    expect(splitAreaQuery('中壢 兒童美術館')).toEqual({ area: '中壢', place: '兒童美術館' });
+    expect(splitAreaQuery('中壢區民權路四段')).toBeNull();
+    expect(splitAreaQuery('Taipei 101')).toBeNull();
+  });
+
+  it('finds 「中壢 兒童美術館」 via Overpass around 中壢', async () => {
+    const overpassBodies: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const u = decodeURIComponent(url);
+        if (u.includes('overpass')) {
+          overpassBodies.push(decodeURIComponent(String(init?.body)));
+          return new Response(
+            JSON.stringify({
+              elements: [
+                { type: 'way', center: { lat: 25.004, lon: 121.207 }, tags: { name: '桃園市立美術館建築工程' } },
+                {
+                  type: 'way',
+                  center: { lat: 25.00533, lon: 121.20626 },
+                  tags: {
+                    name: '桃園市兒童美術館',
+                    tourism: 'museum',
+                    'addr:full': '桃園市中壢區高鐵南路二段90號',
+                  },
+                },
+              ],
+            }),
+          );
+        }
+        if (u.includes('photon') && u.includes('q=中壢區')) {
+          return new Response(
+            JSON.stringify({
+              features: [{ geometry: { coordinates: [121.22, 24.96] }, properties: { name: '中壢區', countrycode: 'TW' } }],
+            }),
+          );
+        }
+        return new Response(u.includes('photon') ? '{"features":[]}' : '[]');
+      }),
+    );
+    const results = await searchLocations('中壢 兒童美術館');
+    expect(results[0]).toMatchObject({ displayName: '桃園市兒童美術館, 桃園市中壢區高鐵南路二段90號', type: 'museum' });
+    // The construction site without a purpose tag is dropped
+    expect(results.some((r) => r.displayName.includes('建築工程'))).toBe(false);
+    expect(overpassBodies[0]).toContain('nwr["name"~"兒童美術館"]');
+  });
+});
