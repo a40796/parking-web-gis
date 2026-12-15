@@ -7,40 +7,166 @@ export interface GeocodeCandidate {
   type: string;
 }
 
-export async function searchLocations(query: string): Promise<GeocodeCandidate[]> {
-  const q = query.trim();
+const USER_AGENT = 'ParkGIS-WebApp/1.0 (https://parking.kansoapp.org)';
+// Taipei / New Taipei bias box: minLng, maxLat, maxLng, minLat (Nominatim viewbox order)
+const TAIPEI_VIEWBOX = '121.40,25.21,121.67,24.95';
+export const geocodeTiming = { nominatimGapMs: 1000 };
+const TAIPEI_CENTER = { lat: 25.04, lng: 121.53 };
+const TW_BOUNDS = { minLat: 21.8, maxLat: 26.5, minLng: 118.0, maxLng: 122.2 };
+const CITY_PATTERN = /(台|臺)(北|中|南|東)|新北|桃園|新竹|苗栗|彰化|南投|雲林|嘉義|屏東|宜蘭|花蓮|高雄|基隆|澎湖|金門|連江/;
+
+/**
+ * Nominatim tokenizes CJK text as whole words, so a partial name such as
+ * 「兒童美術館」 does not match the OSM name 「臺北市兒童美術館」, and 台/臺 are
+ * treated as different characters. Build a few query variants to cover that.
+ */
+export function buildQueryVariants(query: string): string[] {
+  const q = query.trim().replace(/\s+/g, ' ');
   if (!q) return [];
+  const variants = [q];
+  if (q.includes('台')) variants.push(q.replace(/台/g, '臺'));
+  if (q.includes('臺')) variants.push(q.replace(/臺/g, '台'));
+  if (/[\u4e00-\u9fff]/.test(q) && !CITY_PATTERN.test(q)) {
+    variants.push(`臺北市${q}`, `台北市${q}`, `新北市${q}`);
+  }
+  return [...new Set(variants)];
+}
 
-  const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&accept-language=zh-TW,en&q=${encodeURIComponent(q)}`;
+function inTaiwan(lat: number, lng: number): boolean {
+  return (
+    lat >= TW_BOUNDS.minLat &&
+    lat <= TW_BOUNDS.maxLat &&
+    lng >= TW_BOUNDS.minLng &&
+    lng <= TW_BOUNDS.maxLng
+  );
+}
+
+async function fetchJson(url: string, timeoutMs = 6000): Promise<unknown> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 6000);
-
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: {
-        'User-Agent': 'ParkGIS-WebApp/1.0 (https://localhost:9000)',
-      },
+      headers: { 'User-Agent': USER_AGENT, 'Accept-Language': 'zh-TW,zh,en' },
     });
-    if (!res.ok) return [];
-    const data = (await res.json()) as Array<{
-      display_name: string;
-      lat: string;
-      lon: string;
-      type?: string;
-    }>;
-
-    return data.map((item) => ({
-      displayName: item.display_name,
-      lat: Number(item.lat),
-      lng: Number(item.lon),
-      type: item.type || 'place',
-    }));
+    if (!res.ok) return null;
+    return await res.json();
   } catch {
-    return [];
+    return null;
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function searchNominatim(q: string): Promise<GeocodeCandidate[]> {
+  const url =
+    'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&countrycodes=tw' +
+    `&accept-language=zh-TW,en&viewbox=${TAIPEI_VIEWBOX}&q=${encodeURIComponent(q)}`;
+  const data = (await fetchJson(url)) as Array<{
+    display_name: string;
+    lat: string;
+    lon: string;
+    type?: string;
+  }> | null;
+  if (!Array.isArray(data)) return [];
+  return data.map((item) => ({
+    displayName: item.display_name,
+    lat: Number(item.lat),
+    lng: Number(item.lon),
+    type: item.type || 'place',
+  }));
+}
+
+/** Photon (OSM data, Elasticsearch) matches partial CJK names that Nominatim misses. */
+async function searchPhoton(q: string): Promise<GeocodeCandidate[]> {
+  const url =
+    `https://photon.komoot.io/api/?limit=8&lat=${TAIPEI_CENTER.lat}&lon=${TAIPEI_CENTER.lng}` +
+    `&q=${encodeURIComponent(q)}`;
+  const data = (await fetchJson(url)) as {
+    features?: Array<{
+      geometry?: { coordinates?: [number, number] };
+      properties?: Record<string, string | undefined>;
+    }>;
+  } | null;
+  const features = data?.features ?? [];
+  const out: GeocodeCandidate[] = [];
+  for (const f of features) {
+    const coords = f.geometry?.coordinates;
+    const p = f.properties ?? {};
+    if (!coords) continue;
+    const [lng, lat] = coords;
+    if (p.countrycode && p.countrycode.toUpperCase() !== 'TW') continue;
+    if (!inTaiwan(lat, lng)) continue;
+    const parts = [p.name, p.street && `${p.street}${p.housenumber ?? ''}`, p.district, p.city, p.state]
+      .filter((x): x is string => Boolean(x));
+    out.push({
+      displayName: [...new Set(parts)].join(', ') || q,
+      lat,
+      lng,
+      type: p.osm_value || 'place',
+    });
+  }
+  return out;
+}
+
+/** Car parks in our own database whose name or address contains the query. */
+async function searchLocalParks(q: string): Promise<GeocodeCandidate[]> {
+  try {
+    const like = `%${q.replace(/[%_\\]/g, (c) => `\\${c}`)}%`;
+    const { rows } = await pool.query<{ name: string; address: string | null; lat: number; lng: number }>(
+      `SELECT name, address, ST_Y(geom) AS lat, ST_X(geom) AS lng
+         FROM car_parks
+        WHERE name ILIKE $1 OR address ILIKE $1
+        LIMIT 4`,
+      [like],
+    );
+    return rows.map((r) => ({
+      displayName: r.address ? `${r.name}, ${r.address}` : r.name,
+      lat: Number(r.lat),
+      lng: Number(r.lng),
+      type: 'parking',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function dedupe(list: GeocodeCandidate[], limit = 8): GeocodeCandidate[] {
+  const seen = new Set<string>();
+  const out: GeocodeCandidate[] = [];
+  for (const c of list) {
+    if (!Number.isFinite(c.lat) || !Number.isFinite(c.lng)) continue;
+    // ~100 m grid so the same place from two providers shows once
+    const key = `${c.lat.toFixed(3)},${c.lng.toFixed(3)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export async function searchLocations(query: string): Promise<GeocodeCandidate[]> {
+  const variants = buildQueryVariants(query);
+  if (variants.length === 0) return [];
+  const [q] = variants;
+
+  const [nominatim, photon, local] = await Promise.all([
+    searchNominatim(q),
+    searchPhoton(q),
+    searchLocalParks(q),
+  ]);
+  let results = [...nominatim, ...photon];
+
+  // Nominatim needs the full OSM name for CJK; retry with variants only if nothing was found.
+  // Sequential on purpose: Nominatim's usage policy allows ~1 request per second.
+  for (const v of variants.slice(1)) {
+    if (results.length > 0) break;
+    await new Promise((r) => setTimeout(r, geocodeTiming.nominatimGapMs));
+    results = await searchNominatim(v);
+  }
+
+  return dedupe([...results, ...local]);
 }
 
 export async function discoverOsmParkingInBbox(bbox: [number, number, number, number]): Promise<{
