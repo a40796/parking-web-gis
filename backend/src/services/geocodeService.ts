@@ -19,6 +19,11 @@ export interface LatLng {
 }
 const TAIPEI_CENTER: LatLng = { lat: 25.04, lng: 121.53 };
 
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+];
+
 function distanceKm(a: LatLng, b: LatLng): number {
   const rad = Math.PI / 180;
   const dLat = (b.lat - a.lat) * rad;
@@ -57,7 +62,7 @@ export function buildQueryVariants(query: string): string[] {
   const variants = [q];
   if (q.includes('台')) variants.push(q.replace(/台/g, '臺'));
   if (q.includes('臺')) variants.push(q.replace(/臺/g, '台'));
-  if (/[\u4e00-\u9fff]/.test(q) && !CITY_PATTERN.test(q)) {
+  if (/[\u4e00-\u9fff]/.test(q) && !CITY_PATTERN.test(q) && !/[區鄉鎮縣]/.test(q) && !/\s/.test(q)) {
     variants.push(`臺北市${q}`, `台北市${q}`, `新北市${q}`);
   }
   return [...new Set(variants)];
@@ -111,7 +116,7 @@ async function searchNominatim(q: string): Promise<GeocodeCandidate[]> {
 /** Photon (OSM data, Elasticsearch) matches partial CJK names that Nominatim misses. */
 async function searchPhoton(q: string, near: LatLng = TAIPEI_CENTER): Promise<GeocodeCandidate[]> {
   const url =
-    `https://photon.komoot.io/api/?limit=10&lat=${near.lat}&lon=${near.lng}` +
+    `https://photon.komoot.io/api/?limit=10&lang=default&lat=${near.lat}&lon=${near.lng}` +
     `&q=${encodeURIComponent(q)}`;
   const data = (await fetchJson(url)) as {
     features?: Array<{
@@ -177,11 +182,163 @@ function dedupe(list: GeocodeCandidate[], limit = 8): GeocodeCandidate[] {
   return out;
 }
 
+
+/** Nominatim structured search: street + district, which works where free text doesn't. */
+async function searchNominatimStructured(street: string, area: string): Promise<GeocodeCandidate[]> {
+  const url =
+    'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&countrycodes=tw&accept-language=zh-TW,en' +
+    `&street=${encodeURIComponent(street)}&city=${encodeURIComponent(area)}`;
+  const data = (await fetchJson(url)) as Array<{ display_name: string; lat: string; lon: string; type?: string }> | null;
+  if (!Array.isArray(data)) return [];
+  return data.map((item) => ({
+    displayName: item.display_name,
+    lat: Number(item.lat),
+    lng: Number(item.lon),
+    type: item.type || 'road',
+  }));
+}
+
+/**
+ * 「中壢 兒童美術館」: a leading area name, then the place. OSM names rarely contain the
+ * district (the museum is 「桃園市兒童美術館」 in 中壢區), so the pair is searched as
+ * "place, near area" instead of as one string.
+ */
+export function splitAreaQuery(query: string): { area: string; place: string } | null {
+  const q = query.trim();
+  const parts = q.split(/\s+/);
+  if (parts.length >= 2) {
+    const [area, ...rest] = parts;
+    const place = rest.join(' ');
+    // Area must look like a Chinese place name (2–6 chars) and the place must be non-trivial.
+    if (/^[\u4e00-\u9fff]{2,6}$/.test(area) && place.length >= 2) return { area, place };
+    return null;
+  }
+  // 「中壢區民權路四段」: a district (區/鄉/鎮) glued to the rest. Cities (市) are left alone,
+  // because names like 台北市立美術館 would split wrongly.
+  const m = q.match(/^([\u4e00-\u9fff]{1,3}[區鄉鎮])([\u4e00-\u9fff0-9].+)$/);
+  if (m && !CITY_PATTERN.test(m[1])) return { area: m[1], place: m[2] };
+  return null;
+}
+
+/** Where an area name like 中壢 / 中壢區 / 桃園 is, and which city or county it belongs to. */
+async function resolveArea(area: string): Promise<{ center: LatLng; city: string } | null> {
+  const tries = /[區鄉鎮市縣]$/.test(area) ? [area] : [`${area}區`, `${area}市`, area];
+  for (const t of tries) {
+    const url =
+      `https://photon.komoot.io/api/?limit=3&lang=default&lat=${TAIPEI_CENTER.lat}&lon=${TAIPEI_CENTER.lng}` +
+      `&q=${encodeURIComponent(t)}`;
+    const data = (await fetchJson(url)) as {
+      features?: Array<{ geometry?: { coordinates?: [number, number] }; properties?: Record<string, string | undefined> }>;
+    } | null;
+    for (const f of data?.features ?? []) {
+      const c = f.geometry?.coordinates;
+      const p = f.properties ?? {};
+      if (!c || !inTaiwan(c[1], c[0])) continue;
+      // Photon puts the parent municipality in city/state/county depending on the place.
+      const city = [p.city, p.county, p.state].find((v) => v && v !== p.name && /[市縣]$/.test(v)) ?? '';
+      return { center: { lat: c[1], lng: c[0] }, city };
+    }
+  }
+  const hit = (await searchNominatim(area))[0];
+  if (!hit) return null;
+  const city = hit.displayName.split(/,\s*/).find((part) => /[市縣]$/.test(part) && part !== area) ?? '';
+  return { center: { lat: hit.lat, lng: hit.lng }, city };
+}
+
+/** Overpass name search around a point: finds partial CJK names that geocoders miss. */
+async function searchOverpassByName(name: string, near: LatLng, radiusDeg = 0.12): Promise<GeocodeCandidate[]> {
+  // Drop regex/QL special characters (place names don't need them), then accept 台 or 臺.
+  const pattern = name.replace(/[.*+?^${}()|[\]\\"]/g, '').trim().replace(/[臺台]/g, '[臺台]');
+  if (pattern.length < 2) return [];
+  const bbox = [near.lat - radiusDeg, near.lng - radiusDeg, near.lat + radiusDeg, near.lng + radiusDeg]
+    .map((v) => v.toFixed(4))
+    .join(',');
+  const query = `[out:json][timeout:10];nwr["name"~"${pattern}"](${bbox});out center tags 15;`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  try {
+    // The main Overpass server is often "at capacity" (502); ask a mirror at the same time
+    // and use whichever answers with JSON first.
+    const ask = async (endpoint: string) => {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': USER_AGENT },
+        body: `data=${encodeURIComponent(query)}`,
+      });
+      if (!res.ok) throw new Error(`${new URL(endpoint).host} HTTP ${res.status}`);
+      return (await res.json()) as unknown;
+    };
+    const json = (await Promise.any(OVERPASS_ENDPOINTS.map(ask)).catch((err: unknown) => {
+      const reasons = err instanceof AggregateError ? err.errors.map((e) => String(e?.message ?? e)) : [String(err)];
+      console.warn('[geocode] Overpass name search failed:', reasons.join('; '));
+      return {};
+    })) as {
+      elements?: Array<{ lat?: number; lon?: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }>;
+    };
+    const out: GeocodeCandidate[] = [];
+    for (const el of json.elements ?? []) {
+      const lat = el.lat ?? el.center?.lat;
+      const lng = el.lon ?? el.center?.lon;
+      const tags = el.tags ?? {};
+      if (lat === undefined || lng === undefined || !tags.name) continue;
+      // Skip construction sites and bare outlines without a purpose.
+      const type = tags.tourism || tags.amenity || tags.leisure || tags.shop || tags.building || '';
+      if (!type) continue;
+      const addr =
+        tags['addr:full'] ||
+        [tags['addr:city'], tags['addr:district'], tags['addr:street'], tags['addr:housenumber'] && `${tags['addr:housenumber']}號`]
+          .filter(Boolean)
+          .join('');
+      out.push({ displayName: addr ? `${tags.name}, ${addr}` : tags.name, lat, lng, type });
+    }
+    controller.abort(); // stop the slower mirror
+    // Main attractions (museums, etc.) before buildings and parks that merely share a word.
+    const weight = (c: GeocodeCandidate) =>
+      ['museum', 'gallery', 'attraction', 'arts_centre', 'library', 'theatre'].includes(c.type) ? 0 : 1;
+    return out.sort((a, b) => weight(a) - weight(b));
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export async function searchLocations(query: string, near: LatLng = TAIPEI_CENTER): Promise<GeocodeCandidate[]> {
   const variants = buildQueryVariants(query);
   if (variants.length === 0) return [];
   const [q] = variants;
-  const center = inTaiwan(near.lat, near.lng) ? near : TAIPEI_CENTER;
+  let center = inTaiwan(near.lat, near.lng) ? near : TAIPEI_CENTER;
+
+  // 「中壢 兒童美術館」: search the place around the named area.
+  const split = splitAreaQuery(q);
+  if (split) {
+    const area = await resolveArea(split.area);
+    if (area && inTaiwan(area.center.lat, area.center.lng)) {
+      const areaCenter = area.center;
+      center = areaCenter;
+      // The user named the area, so closest to it first.
+      const nearbyOnly = (list: GeocodeCandidate[]) =>
+        list
+          .map((c) => ({ c, d: distanceKm(areaCenter, c) }))
+          .filter((x) => x.d < 25)
+          .sort((a, b) => a.d - b.d)
+          .map((x) => x.c);
+      const isRoad = /[路街道段巷弄號]/.test(split.place);
+      // OSM names usually carry the city, not the district: 中壢 兒童美術館 → 桃園市兒童美術館.
+      const withCity = area.city && !split.place.startsWith(area.city) ? `${area.city}${split.place}` : '';
+      const [structured, photon, photonCity, nominatimCity] = await Promise.all([
+        isRoad ? searchNominatimStructured(split.place, split.area) : Promise.resolve([]),
+        searchPhoton(split.place, areaCenter),
+        withCity ? searchPhoton(withCity, areaCenter) : Promise.resolve([]),
+        withCity && !isRoad ? searchNominatim(withCity) : Promise.resolve([]),
+      ]);
+      let nearby = nearbyOnly([...structured, ...nominatimCity, ...photonCity, ...photon]);
+      // Slow and often busy, so only when the quick lookups found nothing.
+      if (nearby.length === 0 && !isRoad) nearby = nearbyOnly(await searchOverpassByName(split.place, areaCenter));
+      if (nearby.length > 0) return dedupe(nearby);
+    }
+  }
 
   // Optional AI step: the self-hosted LLM turns free-form text into a precise place name.
   const ai = await interpretQuery(q);
@@ -217,6 +374,11 @@ export async function searchLocations(query: string, near: LatLng = TAIPEI_CENTE
     if (results.length > 0) break;
     await new Promise((r) => setTimeout(r, geocodeTiming.nominatimGapMs));
     results = await searchNominatim(v);
+  }
+
+  // Last resort: a name search around the map center catches partial names geocoders miss.
+  if (results.length === 0) {
+    results = await searchOverpassByName(q, center);
   }
 
   return finish(results);
