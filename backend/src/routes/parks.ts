@@ -93,7 +93,10 @@ parksRouter.post('/export', async (req, res, next) => {
 parksRouter.get('/geocode', async (req, res, next) => {
   try {
     const q = typeof req.query.q === 'string' ? req.query.q : '';
-    const candidates = await searchLocations(q);
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    const near = Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : undefined;
+    const candidates = await searchLocations(q, near);
     res.json({ candidates });
   } catch (err) {
     next(err);

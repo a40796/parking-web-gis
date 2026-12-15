@@ -82,3 +82,15 @@ describe('searchLocations', () => {
     expect(results.map((r) => r.displayName)).toEqual(['臺北市兒童美術館, 士林區']);
   });
 });
+
+describe('rankByDistance', async () => {
+  const { rankByDistance } = await import('./geocodeService.js');
+  it('puts places near the map first and keeps provider order inside the metro area', () => {
+    const tainan = { displayName: 'A9倉庫（兒童美術館）, 臺南市', lat: 22.99, lng: 120.2, type: 'building' };
+    const taipeiA = { displayName: '台北A', lat: 25.11, lng: 121.53, type: 'museum' };
+    const taipeiB = { displayName: '台北B', lat: 25.03, lng: 121.56, type: 'museum' };
+    const china = { displayName: '美术馆, 柳州市', lat: 24.38, lng: 109.39, type: 'gallery' };
+    const ranked = rankByDistance([china, tainan, taipeiA, taipeiB], { lat: 25.04, lng: 121.53 });
+    expect(ranked.map((r) => r.displayName)).toEqual(['台北A', '台北B', tainan.displayName, china.displayName]);
+  });
+});
