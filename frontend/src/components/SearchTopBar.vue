@@ -289,7 +289,7 @@ async function handleGeocodeSearch() {
   if (!searchText.value.trim()) return;
   searching.value = true;
   try {
-    candidates.value = await parkingApi.geocode(searchText.value);
+    candidates.value = await parkingApi.geocode(searchText.value, mapStore.center);
     if (candidates.value.length === 0) {
       $q.notify({ type: 'warning', message: '找不到相符的地點，請嘗試其他關鍵字' });
     }

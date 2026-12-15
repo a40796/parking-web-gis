@@ -13,7 +13,36 @@ const USER_AGENT = 'ParkGIS-WebApp/1.0 (https://parking.kansoapp.org)';
 // Taipei / New Taipei bias box: minLng, maxLat, maxLng, minLat (Nominatim viewbox order)
 const TAIPEI_VIEWBOX = '121.40,25.21,121.67,24.95';
 export const geocodeTiming = { nominatimGapMs: 1000 };
-const TAIPEI_CENTER = { lat: 25.04, lng: 121.53 };
+export interface LatLng {
+  lat: number;
+  lng: number;
+}
+const TAIPEI_CENTER: LatLng = { lat: 25.04, lng: 121.53 };
+
+function distanceKm(a: LatLng, b: LatLng): number {
+  const rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad;
+  const dLng = (b.lng - a.lng) * rad;
+  const h =
+    Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLng / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+
+/**
+ * Put places near the map first: same metro area (< 40 km), then the rest of Taiwan by distance.
+ * Inside the metro band the providers' own relevance order is kept.
+ */
+export function rankByDistance(list: GeocodeCandidate[], near: LatLng): GeocodeCandidate[] {
+  return list
+    .map((c, i) => ({ c, i, d: distanceKm(near, c) }))
+    .sort((x, y) => {
+      const bx = x.d < 40 ? 0 : 1;
+      const by = y.d < 40 ? 0 : 1;
+      if (bx !== by) return bx - by;
+      return bx === 0 ? x.i - y.i : x.d - y.d;
+    })
+    .map((x) => x.c);
+}
 const TW_BOUNDS = { minLat: 21.8, maxLat: 26.5, minLng: 118.0, maxLng: 122.2 };
 const CITY_PATTERN = /(台|臺)(北|中|南|東)|新北|桃園|新竹|苗栗|彰化|南投|雲林|嘉義|屏東|宜蘭|花蓮|高雄|基隆|澎湖|金門|連江/;
 
@@ -80,9 +109,9 @@ async function searchNominatim(q: string): Promise<GeocodeCandidate[]> {
 }
 
 /** Photon (OSM data, Elasticsearch) matches partial CJK names that Nominatim misses. */
-async function searchPhoton(q: string): Promise<GeocodeCandidate[]> {
+async function searchPhoton(q: string, near: LatLng = TAIPEI_CENTER): Promise<GeocodeCandidate[]> {
   const url =
-    `https://photon.komoot.io/api/?limit=8&lat=${TAIPEI_CENTER.lat}&lon=${TAIPEI_CENTER.lng}` +
+    `https://photon.komoot.io/api/?limit=10&lat=${near.lat}&lon=${near.lng}` +
     `&q=${encodeURIComponent(q)}`;
   const data = (await fetchJson(url)) as {
     features?: Array<{
@@ -148,10 +177,11 @@ function dedupe(list: GeocodeCandidate[], limit = 8): GeocodeCandidate[] {
   return out;
 }
 
-export async function searchLocations(query: string): Promise<GeocodeCandidate[]> {
+export async function searchLocations(query: string, near: LatLng = TAIPEI_CENTER): Promise<GeocodeCandidate[]> {
   const variants = buildQueryVariants(query);
   if (variants.length === 0) return [];
   const [q] = variants;
+  const center = inTaiwan(near.lat, near.lng) ? near : TAIPEI_CENTER;
 
   // Optional AI step: the self-hosted LLM turns free-form text into a precise place name.
   const ai = await interpretQuery(q);
@@ -159,6 +189,8 @@ export async function searchLocations(query: string): Promise<GeocodeCandidate[]
   const aiExtras = ai ? [...ai.alternatives, q].filter((v) => v !== primary) : [];
 
   const local = searchLocalParks(q);
+  const finish = async (found: GeocodeCandidate[]) =>
+    dedupe(rankByDistance([...found, ...(await local)], center));
 
   if (isGooglePlacesEnabled()) {
     let results = await searchGooglePlaces(primary);
@@ -166,12 +198,17 @@ export async function searchLocations(query: string): Promise<GeocodeCandidate[]
       if (results.length > 0) break;
       results = await searchGooglePlaces(v);
     }
-    if (results.length > 0) return dedupe([...results, ...(await local)]);
+    if (results.length > 0) return finish(results);
     // Google found nothing or failed: fall through to the free providers.
   }
 
-  const [nominatim, photon] = await Promise.all([searchNominatim(primary), searchPhoton(primary)]);
-  let results = [...nominatim, ...photon];
+  // Photon has no strict rate limit, so ask it about the AI rewrite and the raw text together.
+  const photonQueries = [...new Set([primary, ...(ai ? [q] : [])])];
+  const [nominatim, ...photonLists] = await Promise.all([
+    searchNominatim(primary),
+    ...photonQueries.map((pq) => searchPhoton(pq, center)),
+  ]);
+  let results = [...nominatim, ...photonLists.flat()];
 
   // Nominatim needs the full OSM name for CJK; retry with variants only if nothing was found.
   // Sequential on purpose: Nominatim's usage policy allows ~1 request per second.
@@ -182,7 +219,7 @@ export async function searchLocations(query: string): Promise<GeocodeCandidate[]
     results = await searchNominatim(v);
   }
 
-  return dedupe([...results, ...(await local)]);
+  return finish(results);
 }
 
 export async function discoverOsmParkingInBbox(bbox: [number, number, number, number]): Promise<{

@@ -53,10 +53,15 @@ export const parkingApi = {
     return data as Blob;
   },
 
-  async geocode(q: string): Promise<GeocodeCandidate[]> {
+  async geocode(q: string, near?: [number, number]): Promise<GeocodeCandidate[]> {
+    const params: Record<string, string | number> = { q };
+    if (near) {
+      params.lng = near[0];
+      params.lat = near[1];
+    }
     const { data } = await apiClient.get<{ candidates: GeocodeCandidate[] }>(
       '/parks/geocode',
-      { params: { q } },
+      { params },
     );
     return data.candidates;
   },
