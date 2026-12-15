@@ -3,14 +3,24 @@ import { isSupportedCity, syncParkingData } from './tdxService.js';
 
 let running = false;
 let lastFullSync = 0;
+/** Cities whose last full sync found no car parks; skipped until the next full sync. */
+const emptyCities = new Set<string>();
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function runOnce() {
   if (running) return;
   running = true;
   try {
     const full = Date.now() - lastFullSync >= env.tdxFullSyncHours * 3600_000;
+    if (full) emptyCities.clear();
+    let first = true;
     for (const city of env.tdxCities) {
+      if (!full && emptyCities.has(city)) continue;
+      if (!first) await sleep(env.tdxCityDelayMs);
+      first = false;
       const result = await syncParkingData(city, { full });
+      if (full && result.mode === 'tdx' && result.syncedCount === 0) emptyCities.add(city);
       console.log(`[TDX sync] ${result.message}`);
     }
     if (full) lastFullSync = Date.now();

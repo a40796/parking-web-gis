@@ -17,8 +17,10 @@ export const env = {
     process.env.DATABASE_URL || 'postgresql://postgres@localhost:5432/parking_gis',
   tdxClientId: process.env.TDX_CLIENT_ID?.trim() || '',
   tdxClientSecret: process.env.TDX_CLIENT_SECRET?.trim() || '',
-  /** TDX city codes to keep in sync, e.g. "Taipei,NewTaipei". */
+  /** TDX city codes to keep in sync, e.g. "Taipei,NewTaipei", or "all" for every supported city. */
   tdxCities: list(process.env.TDX_CITIES, ['Taipei']),
+  /** Pause between cities in one sync round, to stay well under TDX rate limits. */
+  tdxCityDelayMs: Math.max(0, Number(process.env.TDX_CITY_DELAY_MS || 500)),
   /** How often to refresh remaining spaces, in seconds (minimum 60). */
   tdxSyncIntervalSeconds: Math.max(60, Number(process.env.TDX_SYNC_INTERVAL_SECONDS || 120)),
   /** How often to refresh car park info (names, fares, positions), in hours. */
