@@ -101,7 +101,9 @@ describe('area + place queries', async () => {
 
   it('splits a leading area name', () => {
     expect(splitAreaQuery('中壢 兒童美術館')).toEqual({ area: '中壢', place: '兒童美術館' });
-    expect(splitAreaQuery('中壢區民權路四段')).toBeNull();
+    expect(splitAreaQuery('中壢區民權路四段')).toEqual({ area: '中壢區', place: '民權路四段' });
+    expect(splitAreaQuery('台北市立美術館')).toBeNull();
+    expect(splitAreaQuery('兒童美術館')).toBeNull();
     expect(splitAreaQuery('Taipei 101')).toBeNull();
   });
 
@@ -145,5 +147,35 @@ describe('area + place queries', async () => {
     // The construction site without a purpose tag is dropped
     expect(results.some((r) => r.displayName.includes('建築工程'))).toBe(false);
     expect(overpassBodies[0]).toContain('nwr["name"~"兒童美術館"]');
+  });
+});
+
+describe('district + road', async () => {
+  const { searchLocations, buildQueryVariants } = await import('./geocodeService.js');
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('does not prefix Taipei onto a query that names a district', () => {
+    expect(buildQueryVariants('中壢區民權路四段')).toEqual(['中壢區民權路四段']);
+  });
+
+  it('uses Nominatim structured search near the district and ignores Taipei roads', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const u = decodeURIComponent(url);
+        if (u.includes('photon') && u.includes('q=中壢區')) {
+          return new Response(JSON.stringify({ features: [{ geometry: { coordinates: [121.22493, 24.96535] }, properties: { name: '中壢區', countrycode: 'TW' } }] }));
+        }
+        if (u.includes('nominatim') && u.includes('street=民權路四段') && u.includes('city=中壢區')) {
+          return new Response(JSON.stringify([{ display_name: '民權路四段, 芝芭里, 中壢區, 桃園市', lat: '25.0048534', lon: '121.2028612', type: 'tertiary' }]));
+        }
+        if (u.includes('nominatim')) {
+          return new Response(JSON.stringify([{ display_name: '民權國小, 民權東路四段, 松山區, 臺北市', lat: '25.062', lon: '121.561' }]));
+        }
+        return new Response(u.includes('photon') ? '{"features":[]}' : '[]');
+      }),
+    );
+    const results = await searchLocations('中壢區民權路四段', { lat: 25.0339, lng: 121.5645 });
+    expect(results.map((r) => r.displayName)).toEqual(['民權路四段, 芝芭里, 中壢區, 桃園市']);
   });
 });

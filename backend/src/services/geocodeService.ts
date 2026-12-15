@@ -19,6 +19,11 @@ export interface LatLng {
 }
 const TAIPEI_CENTER: LatLng = { lat: 25.04, lng: 121.53 };
 
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+];
+
 function distanceKm(a: LatLng, b: LatLng): number {
   const rad = Math.PI / 180;
   const dLat = (b.lat - a.lat) * rad;
@@ -57,7 +62,7 @@ export function buildQueryVariants(query: string): string[] {
   const variants = [q];
   if (q.includes('台')) variants.push(q.replace(/台/g, '臺'));
   if (q.includes('臺')) variants.push(q.replace(/臺/g, '台'));
-  if (/[\u4e00-\u9fff]/.test(q) && !CITY_PATTERN.test(q)) {
+  if (/[\u4e00-\u9fff]/.test(q) && !CITY_PATTERN.test(q) && !/[區鄉鎮縣]/.test(q) && !/\s/.test(q)) {
     variants.push(`臺北市${q}`, `台北市${q}`, `新北市${q}`);
   }
   return [...new Set(variants)];
@@ -178,19 +183,41 @@ function dedupe(list: GeocodeCandidate[], limit = 8): GeocodeCandidate[] {
 }
 
 
+/** Nominatim structured search: street + district, which works where free text doesn't. */
+async function searchNominatimStructured(street: string, area: string): Promise<GeocodeCandidate[]> {
+  const url =
+    'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&countrycodes=tw&accept-language=zh-TW,en' +
+    `&street=${encodeURIComponent(street)}&city=${encodeURIComponent(area)}`;
+  const data = (await fetchJson(url)) as Array<{ display_name: string; lat: string; lon: string; type?: string }> | null;
+  if (!Array.isArray(data)) return [];
+  return data.map((item) => ({
+    displayName: item.display_name,
+    lat: Number(item.lat),
+    lng: Number(item.lon),
+    type: item.type || 'road',
+  }));
+}
+
 /**
  * 「中壢 兒童美術館」: a leading area name, then the place. OSM names rarely contain the
  * district (the museum is 「桃園市兒童美術館」 in 中壢區), so the pair is searched as
  * "place, near area" instead of as one string.
  */
 export function splitAreaQuery(query: string): { area: string; place: string } | null {
-  const parts = query.trim().split(/\s+/);
-  if (parts.length < 2) return null;
-  const [area, ...rest] = parts;
-  const place = rest.join(' ');
-  // Area must look like a Chinese place name (2–6 chars) and the place must be non-trivial.
-  if (!/^[\u4e00-\u9fff]{2,6}$/.test(area) || place.length < 2) return null;
-  return { area, place };
+  const q = query.trim();
+  const parts = q.split(/\s+/);
+  if (parts.length >= 2) {
+    const [area, ...rest] = parts;
+    const place = rest.join(' ');
+    // Area must look like a Chinese place name (2–6 chars) and the place must be non-trivial.
+    if (/^[\u4e00-\u9fff]{2,6}$/.test(area) && place.length >= 2) return { area, place };
+    return null;
+  }
+  // 「中壢區民權路四段」: a district (區/鄉/鎮) glued to the rest. Cities (市) are left alone,
+  // because names like 台北市立美術館 would split wrongly.
+  const m = q.match(/^([\u4e00-\u9fff]{1,3}[區鄉鎮])([\u4e00-\u9fff0-9].+)$/);
+  if (m && !CITY_PATTERN.test(m[1])) return { area: m[1], place: m[2] };
+  return null;
 }
 
 /** Where an area name like 中壢 / 中壢區 / 桃園 is. */
@@ -214,16 +241,25 @@ async function searchOverpassByName(name: string, near: LatLng, radiusDeg = 0.12
     .join(',');
   const query = `[out:json][timeout:10];nwr["name"~"${pattern}"](${bbox});out center tags 15;`;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000);
+  const timeout = setTimeout(() => controller.abort(), 12000);
   try {
-    const res = await fetch('https://overpass-api.de/api/interpreter', {
-      method: 'POST',
-      signal: controller.signal,
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': USER_AGENT },
-      body: `data=${encodeURIComponent(query)}`,
-    });
-    if (!res.ok) return [];
-    const json = (await res.json()) as {
+    // The main Overpass server is often "at capacity" (502); ask a mirror at the same time
+    // and use whichever answers with JSON first.
+    const ask = async (endpoint: string) => {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': USER_AGENT },
+        body: `data=${encodeURIComponent(query)}`,
+      });
+      if (!res.ok) throw new Error(`${new URL(endpoint).host} HTTP ${res.status}`);
+      return (await res.json()) as unknown;
+    };
+    const json = (await Promise.any(OVERPASS_ENDPOINTS.map(ask)).catch((err: unknown) => {
+      const reasons = err instanceof AggregateError ? err.errors.map((e) => String(e?.message ?? e)) : [String(err)];
+      console.warn('[geocode] Overpass name search failed:', reasons.join('; '));
+      return {};
+    })) as {
       elements?: Array<{ lat?: number; lon?: number; center?: { lat: number; lon: number }; tags?: Record<string, string> }>;
     };
     const out: GeocodeCandidate[] = [];
@@ -242,6 +278,7 @@ async function searchOverpassByName(name: string, near: LatLng, radiusDeg = 0.12
           .join('');
       out.push({ displayName: addr ? `${tags.name}, ${addr}` : tags.name, lat, lng, type });
     }
+    controller.abort(); // stop the slower mirror
     // Main attractions (museums, etc.) before buildings and parks that merely share a word.
     const weight = (c: GeocodeCandidate) =>
       ['museum', 'gallery', 'attraction', 'arts_centre', 'library', 'theatre'].includes(c.type) ? 0 : 1;
@@ -265,11 +302,13 @@ export async function searchLocations(query: string, near: LatLng = TAIPEI_CENTE
     const areaCenter = await resolveArea(split.area);
     if (areaCenter && inTaiwan(areaCenter.lat, areaCenter.lng)) {
       center = areaCenter;
-      const [photon, overpass] = await Promise.all([
+      const isRoad = /[路街道段巷弄號]/.test(split.place);
+      const [structured, photon, overpass] = await Promise.all([
+        isRoad ? searchNominatimStructured(split.place, split.area) : Promise.resolve([]),
         searchPhoton(split.place, areaCenter),
-        searchOverpassByName(split.place, areaCenter),
+        isRoad ? Promise.resolve([]) : searchOverpassByName(split.place, areaCenter),
       ]);
-      const nearby = rankByDistance([...overpass, ...photon], areaCenter).filter(
+      const nearby = rankByDistance([...structured, ...overpass, ...photon], areaCenter).filter(
         (c) => distanceKm(areaCenter, c) < 25,
       );
       if (nearby.length > 0) return dedupe(nearby);
