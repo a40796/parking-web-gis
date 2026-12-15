@@ -27,9 +27,11 @@ export const env = {
   keepMockData: process.env.KEEP_MOCK_DATA === 'true',
   corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:9000',
   /** Built frontend folder to serve (e.g. ../frontend/dist/spa). Empty = API only. */
-  /** Optional: Claude rewrites free-form place searches when set. */
-  anthropicApiKey: process.env.ANTHROPIC_API_KEY?.trim() || '',
-  aiSearchModel: process.env.AI_SEARCH_MODEL?.trim() || 'claude-opus-5-5',
+  /** Optional: self-hosted LLM (OpenAI-compatible, e.g. Gemma on Ollama) rewrites place searches. */
+  llmBaseUrl: process.env.LLM_BASE_URL?.trim() || '',
+  llmModel: process.env.LLM_MODEL?.trim() || '',
+  llmApiKey: process.env.LLM_API_KEY?.trim() || '',
+  llmTimeoutMs: Math.max(1000, Number(process.env.LLM_TIMEOUT_MS || 8000)),
   /** Optional: Google Places API (New) key for more accurate place search in Taiwan. */
   googleMapsApiKey: process.env.GOOGLE_MAPS_API_KEY?.trim() || '',
   staticDir: process.env.STATIC_DIR ? path.resolve(process.env.STATIC_DIR) : '',

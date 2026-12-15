@@ -25,7 +25,7 @@ vi.mock('./googlePlacesService.js', () => ({
 const { searchLocations } = await import('./geocodeService.js');
 
 describe('searchLocations with AI + Google Places', () => {
-  it('searches Google with the name Claude produced', async () => {
+  it('searches Google with the name the LLM produced', async () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
     const results = await searchLocations('天母那間兒童美術館');
@@ -34,5 +34,16 @@ describe('searchLocations with AI + Google Places', () => {
     // Free providers are not called when Google answered
     expect(fetchSpy).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
+  });
+});
+
+describe('parseInterpretation', async () => {
+  const { parseInterpretation } = await vi.importActual<typeof import('./aiQueryService.js')>('./aiQueryService.js');
+  it('reads JSON wrapped in a code fence', () => {
+    const r = parseInterpretation('```json\n{"searchText":"臺北市兒童美術館","alternatives":["兒童美術館"],"city":"臺北市"}\n```');
+    expect(r).toEqual({ searchText: '臺北市兒童美術館', alternatives: ['兒童美術館'], city: '臺北市' });
+  });
+  it('returns null for non-JSON', () => {
+    expect(parseInterpretation('sorry')).toBeNull();
   });
 });

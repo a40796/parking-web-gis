@@ -153,7 +153,7 @@ export async function searchLocations(query: string): Promise<GeocodeCandidate[]
   if (variants.length === 0) return [];
   const [q] = variants;
 
-  // Optional AI step: Claude turns free-form text into a precise place name.
+  // Optional AI step: the self-hosted LLM turns free-form text into a precise place name.
   const ai = await interpretQuery(q);
   const primary = ai?.searchText || q;
   const aiExtras = ai ? [...ai.alternatives, q].filter((v) => v !== primary) : [];
