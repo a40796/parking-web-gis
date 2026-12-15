@@ -116,7 +116,7 @@ async function searchNominatim(q: string): Promise<GeocodeCandidate[]> {
 /** Photon (OSM data, Elasticsearch) matches partial CJK names that Nominatim misses. */
 async function searchPhoton(q: string, near: LatLng = TAIPEI_CENTER): Promise<GeocodeCandidate[]> {
   const url =
-    `https://photon.komoot.io/api/?limit=10&lat=${near.lat}&lon=${near.lng}` +
+    `https://photon.komoot.io/api/?limit=10&lang=default&lat=${near.lat}&lon=${near.lng}` +
     `&q=${encodeURIComponent(q)}`;
   const data = (await fetchJson(url)) as {
     features?: Array<{
@@ -220,15 +220,29 @@ export function splitAreaQuery(query: string): { area: string; place: string } |
   return null;
 }
 
-/** Where an area name like 中壢 / 中壢區 / 桃園 is. */
-async function resolveArea(area: string): Promise<LatLng | null> {
+/** Where an area name like 中壢 / 中壢區 / 桃園 is, and which city or county it belongs to. */
+async function resolveArea(area: string): Promise<{ center: LatLng; city: string } | null> {
   const tries = /[區鄉鎮市縣]$/.test(area) ? [area] : [`${area}區`, `${area}市`, area];
   for (const t of tries) {
-    const hit = (await searchPhoton(t, TAIPEI_CENTER))[0];
-    if (hit) return { lat: hit.lat, lng: hit.lng };
+    const url =
+      `https://photon.komoot.io/api/?limit=3&lang=default&lat=${TAIPEI_CENTER.lat}&lon=${TAIPEI_CENTER.lng}` +
+      `&q=${encodeURIComponent(t)}`;
+    const data = (await fetchJson(url)) as {
+      features?: Array<{ geometry?: { coordinates?: [number, number] }; properties?: Record<string, string | undefined> }>;
+    } | null;
+    for (const f of data?.features ?? []) {
+      const c = f.geometry?.coordinates;
+      const p = f.properties ?? {};
+      if (!c || !inTaiwan(c[1], c[0])) continue;
+      // Photon puts the parent municipality in city/state/county depending on the place.
+      const city = [p.city, p.county, p.state].find((v) => v && v !== p.name && /[市縣]$/.test(v)) ?? '';
+      return { center: { lat: c[1], lng: c[0] }, city };
+    }
   }
   const hit = (await searchNominatim(area))[0];
-  return hit ? { lat: hit.lat, lng: hit.lng } : null;
+  if (!hit) return null;
+  const city = hit.displayName.split(/,\s*/).find((part) => /[市縣]$/.test(part) && part !== area) ?? '';
+  return { center: { lat: hit.lat, lng: hit.lng }, city };
 }
 
 /** Overpass name search around a point: finds partial CJK names that geocoders miss. */
@@ -299,18 +313,29 @@ export async function searchLocations(query: string, near: LatLng = TAIPEI_CENTE
   // 「中壢 兒童美術館」: search the place around the named area.
   const split = splitAreaQuery(q);
   if (split) {
-    const areaCenter = await resolveArea(split.area);
-    if (areaCenter && inTaiwan(areaCenter.lat, areaCenter.lng)) {
+    const area = await resolveArea(split.area);
+    if (area && inTaiwan(area.center.lat, area.center.lng)) {
+      const areaCenter = area.center;
       center = areaCenter;
+      // The user named the area, so closest to it first.
+      const nearbyOnly = (list: GeocodeCandidate[]) =>
+        list
+          .map((c) => ({ c, d: distanceKm(areaCenter, c) }))
+          .filter((x) => x.d < 25)
+          .sort((a, b) => a.d - b.d)
+          .map((x) => x.c);
       const isRoad = /[路街道段巷弄號]/.test(split.place);
-      const [structured, photon, overpass] = await Promise.all([
+      // OSM names usually carry the city, not the district: 中壢 兒童美術館 → 桃園市兒童美術館.
+      const withCity = area.city && !split.place.startsWith(area.city) ? `${area.city}${split.place}` : '';
+      const [structured, photon, photonCity, nominatimCity] = await Promise.all([
         isRoad ? searchNominatimStructured(split.place, split.area) : Promise.resolve([]),
         searchPhoton(split.place, areaCenter),
-        isRoad ? Promise.resolve([]) : searchOverpassByName(split.place, areaCenter),
+        withCity ? searchPhoton(withCity, areaCenter) : Promise.resolve([]),
+        withCity && !isRoad ? searchNominatim(withCity) : Promise.resolve([]),
       ]);
-      const nearby = rankByDistance([...structured, ...overpass, ...photon], areaCenter).filter(
-        (c) => distanceKm(areaCenter, c) < 25,
-      );
+      let nearby = nearbyOnly([...structured, ...nominatimCity, ...photonCity, ...photon]);
+      // Slow and often busy, so only when the quick lookups found nothing.
+      if (nearby.length === 0 && !isRoad) nearby = nearbyOnly(await searchOverpassByName(split.place, areaCenter));
       if (nearby.length > 0) return dedupe(nearby);
     }
   }

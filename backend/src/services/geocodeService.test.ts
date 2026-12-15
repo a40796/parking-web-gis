@@ -135,6 +135,7 @@ describe('area + place queries', async () => {
         if (u.includes('photon') && u.includes('q=中壢區')) {
           return new Response(
             JSON.stringify({
+              // No city here, so the 「city + place」 lookup is skipped and Overpass is used.
               features: [{ geometry: { coordinates: [121.22, 24.96] }, properties: { name: '中壢區', countrycode: 'TW' } }],
             }),
           );
@@ -177,5 +178,34 @@ describe('district + road', async () => {
     );
     const results = await searchLocations('中壢區民權路四段', { lat: 25.0339, lng: 121.5645 });
     expect(results.map((r) => r.displayName)).toEqual(['民權路四段, 芝芭里, 中壢區, 桃園市']);
+  });
+});
+
+describe('area + place via city name', async () => {
+  const { searchLocations } = await import('./geocodeService.js');
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('turns 「中壢 兒童美術館」 into 「桃園市兒童美術館」 without Overpass', async () => {
+    const seen: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const u = decodeURIComponent(url);
+        seen.push(u);
+        if (u.includes('photon') && u.includes('q=中壢區')) {
+          return new Response(JSON.stringify({ features: [{ geometry: { coordinates: [121.22493, 24.96535] }, properties: { name: '中壢區', state: '桃園市', countrycode: 'TW' } }] }));
+        }
+        if (u.includes('nominatim') && u.includes('q=桃園市兒童美術館')) {
+          return new Response(JSON.stringify([
+            { display_name: '桃園市兒童美術館, 90, 高鐵南路二段, 中壢區, 桃園市', lat: '25.0053248', lon: '121.2062576', type: 'museum' },
+            { display_name: '桃園市立兒童美術館, 大智路, 八德區, 桃園市', lat: '24.9648685', lon: '121.2995397', type: 'museum' },
+          ]));
+        }
+        return new Response(u.includes('photon') ? '{"features":[]}' : '[]');
+      }),
+    );
+    const results = await searchLocations('中壢 兒童美術館');
+    expect(results[0].displayName).toContain('桃園市兒童美術館');
+    expect(seen.some((u) => u.includes('overpass'))).toBe(false);
   });
 });
