@@ -1,4 +1,6 @@
 import { computeAvailabilityStatus, pool } from '../db/pool.js';
+import { interpretQuery } from './aiQueryService.js';
+import { isGooglePlacesEnabled, searchGooglePlaces } from './googlePlacesService.js';
 
 export interface GeocodeCandidate {
   displayName: string;
@@ -151,22 +153,36 @@ export async function searchLocations(query: string): Promise<GeocodeCandidate[]
   if (variants.length === 0) return [];
   const [q] = variants;
 
-  const [nominatim, photon, local] = await Promise.all([
-    searchNominatim(q),
-    searchPhoton(q),
-    searchLocalParks(q),
-  ]);
+  // Optional AI step: the self-hosted LLM turns free-form text into a precise place name.
+  const ai = await interpretQuery(q);
+  const primary = ai?.searchText || q;
+  const aiExtras = ai ? [...ai.alternatives, q].filter((v) => v !== primary) : [];
+
+  const local = searchLocalParks(q);
+
+  if (isGooglePlacesEnabled()) {
+    let results = await searchGooglePlaces(primary);
+    for (const v of aiExtras) {
+      if (results.length > 0) break;
+      results = await searchGooglePlaces(v);
+    }
+    if (results.length > 0) return dedupe([...results, ...(await local)]);
+    // Google found nothing or failed: fall through to the free providers.
+  }
+
+  const [nominatim, photon] = await Promise.all([searchNominatim(primary), searchPhoton(primary)]);
   let results = [...nominatim, ...photon];
 
   // Nominatim needs the full OSM name for CJK; retry with variants only if nothing was found.
   // Sequential on purpose: Nominatim's usage policy allows ~1 request per second.
-  for (const v of variants.slice(1)) {
+  const retries = [...new Set([...aiExtras, ...variants.slice(1)])].filter((v) => v !== primary);
+  for (const v of retries) {
     if (results.length > 0) break;
     await new Promise((r) => setTimeout(r, geocodeTiming.nominatimGapMs));
     results = await searchNominatim(v);
   }
 
-  return dedupe([...results, ...local]);
+  return dedupe([...results, ...(await local)]);
 }
 
 export async function discoverOsmParkingInBbox(bbox: [number, number, number, number]): Promise<{
