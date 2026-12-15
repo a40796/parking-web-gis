@@ -18,8 +18,25 @@ export const TDX_SUPPORTED_CITIES = [
   { code: 'Keelung', label: '基隆市' },
   { code: 'Hsinchu', label: '新竹市' },
   { code: 'HsinchuCounty', label: '新竹縣' },
+  { code: 'MiaoliCounty', label: '苗栗縣' },
+  { code: 'ChanghuaCounty', label: '彰化縣' },
+  { code: 'NantouCounty', label: '南投縣' },
+  { code: 'YunlinCounty', label: '雲林縣' },
+  { code: 'Chiayi', label: '嘉義市' },
+  { code: 'ChiayiCounty', label: '嘉義縣' },
+  { code: 'PingtungCounty', label: '屏東縣' },
+  { code: 'YilanCounty', label: '宜蘭縣' },
   { code: 'HualienCounty', label: '花蓮縣' },
+  { code: 'TaitungCounty', label: '台東縣' },
+  { code: 'PenghuCounty', label: '澎湖縣' },
+  { code: 'KinmenCounty', label: '金門縣' },
+  { code: 'LienchiangCounty', label: '連江縣' },
 ] as const;
+
+// TDX_CITIES=all means every supported city and county.
+if (env.tdxCities.some((c) => c.toLowerCase() === 'all')) {
+  env.tdxCities = TDX_SUPPORTED_CITIES.map((c) => c.code);
+}
 
 export function isSupportedCity(city: string): boolean {
   return TDX_SUPPORTED_CITIES.some((c) => c.code === city);
